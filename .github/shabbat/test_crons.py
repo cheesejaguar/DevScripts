@@ -20,6 +20,8 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from wiring import EMPTY, field_value, gated, mapping, names, sequence
+
 # Walk up from this file to the repo root (look for .git or .github).
 HERE = Path(__file__).resolve().parent
 
@@ -272,269 +274,107 @@ def guard_sync_ok() -> list[str]:
 
 
 
-def _job_blocks(text: str) -> dict[str, str]:
-    """Split a workflow into indent-2 job name -> raw job body (including name line)."""
-    lines = text.splitlines()
-    try:
-        jobs_i = next(i for i, ln in enumerate(lines) if ln == "jobs:" or ln.startswith("jobs:"))
-    except StopIteration:
-        return {}
-    blocks: dict[str, list[str]] = {}
-    current: str | None = None
-    for ln in lines[jobs_i + 1 :]:
-        if ln.startswith("  ") and not ln.startswith("    ") and ln.strip().endswith(":"):
-            name = ln.strip().rstrip(":")
-            current = name
-            blocks[current] = [ln]
-        elif current is not None:
-            if ln and not ln.startswith(" ") and not ln.startswith("\t"):
-                break
-            blocks[current].append(ln)
-    return {k: "\n".join(v) for k, v in blocks.items()}
+GUARD_WORKFLOW = "./.github/workflows/shabbat-guard.yml"
+HOSTED_RUNNER = re.compile(r"(?:ubuntu|windows|macos)-(?:latest|[0-9.]+)(?:-arm)?")
+STEP_GUARD = "steps.recheck.outputs.proceed == 'true'"
+PUSH = re.compile(r"(?m)(?:^|[;&|])\s*git[ \t]+push\b")
+
+
+def _needs_guard(job, predecessor):
+    return gated(job, f"needs.{predecessor}.outputs.proceed == 'true'")
+
+
+def _empty_permissions(fields):
+    return re.fullmatch(r"\{\s*}", field_value(fields, "permissions")) is not None
 
 
 def check_workflow_wiring(wf: Path) -> list[str]:
-    """Enforce Kyle's wiring nits/minors on workflows that use the Shabbat guard."""
-    text = wf.read_text()
+    """Check runner and dependency gates for event-triggered workflows."""
     rel = f".github/workflows/{wf.name}"
-    problems: list[str] = []
-    if "shabbat-guard.yml" not in text and wf.name != "shabbat-guard.yml":
-        return problems
-
+    workflow = mapping(wf.read_text().splitlines())
+    jobs = {name: mapping(field.lines) for name, field in mapping(
+        workflow.get("jobs", EMPTY).lines
+    ).items()}
     if wf.name == "shabbat-guard.yml":
-        if "permissions: {}" not in text:
-            problems.append(f"{rel}: reusable guard job must set permissions: {{}}")
+        problems = []
+        for name, job in jobs.items():
+            if not HOSTED_RUNNER.fullmatch(field_value(job, "runs-on")):
+                problems.append(f"{rel}: reusable guard job {name!r} must run on a hosted runner")
+            if not (_empty_permissions(job) or ("permissions" not in job
+                                                and _empty_permissions(workflow))):
+                problems.append(f"{rel}: reusable guard job {name!r} must set permissions: {{}}")
         return problems
+    if not names(workflow, "on") - {"workflow_call", "workflow_dispatch", ""}:
+        return []
 
-    jobs = _job_blocks(text)
-    for name, body in jobs.items():
-        if "shabbat-guard.yml" in body and "uses:" in body:
-            if "permissions: {}" not in body:
-                problems.append(f"{rel}: job {name!r} (guard caller) must set permissions: {{}}")
+    problems = []
+    callers = {
+        name for name, job in jobs.items() if field_value(job, "uses") == GUARD_WORKFLOW
+    }
+    dependencies = {name: names(job, "needs") for name, job in jobs.items()}
+    recheck_jobs = []
+    for name, job in jobs.items():
+        label = f"{rel}: job {name!r}"
+        if name in callers:
+            if not _empty_permissions(job):
+                problems.append(f"{label} (guard caller) must set permissions: {{}}")
+            continue
+        runners = names(job, "runs-on")
+        # Groups and dynamic labels may route to self-hosted runners.
+        if any(not HOSTED_RUNNER.fullmatch(runner) for runner in runners):
+            if ("shabbat-guard" not in callers or "shabbat-guard" not in dependencies[name]
+                    or not _needs_guard(job, "shabbat-guard")):
+                problems.append(
+                    f"{label} must depend on the hosted shabbat-guard caller and gate its "
+                    "job-level if on needs.shabbat-guard.outputs.proceed == 'true'"
+                )
 
-    for name, body in jobs.items():
-        if _is_guard_caller(body):
+        steps = [mapping(lines) for lines in sequence(job.get("steps", EMPTY).lines)]
+        if not steps and field_value(job, "uses"):
+            problems.append(f"{label} uses a reusable workflow and cannot recheck on its runner")
             continue
-        steps = _steps(body)
-        if not steps:
-            if _job_level_uses(body):
-                problems.append(
-                    f"{rel}: job {name!r} uses a reusable workflow and has no "
-                    "steps, so it cannot recheck as a first step; do not put "
-                    "Shabbat-gated work behind a job-level uses:"
-                )
+        if not steps or field_value(steps[0], "id") != "recheck":
+            problems.append(f"{label} must start with an on-runner recheck step (id: recheck)")
             continue
-        # Every work job — plain hosted ubuntu-latest included — must recheck
-        # as its own first step. No job may rely on another job's earlier recheck.
-        if _step_id(steps[0]) != "recheck":
-            problems.append(
-                f"{rel}: job {name!r} must start with an on-runner recheck "
-                "step (id: recheck, first step); a job-level if: on another "
-                "job's proceed is not enough"
-            )
-            continue
-        first = steps[0]
-        if "shell: bash" not in first:
-            problems.append(f"{rel}: job {name!r} recheck step must set shell: bash")
-        for i, step in enumerate(steps[1:], start=2):
-            if not _step_gated_on_recheck(step):
-                problems.append(
-                    f"{rel}: job {name!r} step {i} must set "
-                    "if: steps.recheck.outputs.proceed == 'true'"
-                )
-        for i, step in enumerate(steps):
-            if not _step_does_git_push(step):
+        recheck_jobs.append(name)
+        if field_value(steps[0], "shell") != "bash":
+            problems.append(f"{label} recheck step must set shell: bash")
+        for index, step in enumerate(steps, start=1):
+            if index > 1 and not gated(step, STEP_GUARD):
+                problems.append(f"{label} step {index} must require {STEP_GUARD}")
+            if not PUSH.search(field_value(step, "run")):
                 continue
-            if i == 0 or not _is_recheck_step(steps[i - 1]):
+            previous = steps[index - 2] if index > 1 else {}
+            previous_id = field_value(previous, "id")
+            if not previous_id.startswith("recheck-"):
                 problems.append(
-                    f"{rel}: job {name!r} step {i + 1} runs git push and must "
-                    "be immediately preceded by a recheck step (id: recheck "
-                    "or recheck-*) so a delayed push cannot enter the window"
+                    f"{label} step {index} runs git push and must be immediately "
+                    "preceded by a fresh recheck step (id: recheck-*)"
                 )
                 continue
-            prev = steps[i - 1]
-            prev_id = _step_id(prev)
-            if "shell: bash" not in prev:
+            if field_value(previous, "shell") != "bash":
+                problems.append(f"{label} {previous_id} before git push must set shell: bash")
+            fresh_guard = f"steps.{previous_id}.outputs.proceed == 'true'"
+            if not gated(step, fresh_guard):
+                problems.append(f"{label} step {index} runs git push and must require {fresh_guard}")
+
+    for source in recheck_jobs:
+        dependents = [name for name, needs in dependencies.items() if source in needs]
+        if dependents:
+            outputs = mapping(jobs[source].get("outputs", EMPTY).lines)
+            if not re.fullmatch(r"\$\{\{\s*steps\.recheck\.outputs\.proceed\s*}}",
+                                field_value(outputs, "proceed")):
                 problems.append(
-                    f"{rel}: job {name!r} step {i} (recheck before git push) "
-                    "must set shell: bash"
-                )
-            if not _step_gated_on_recheck_id(step, prev_id):
-                problems.append(
-                    f"{rel}: job {name!r} step {i + 1} runs git push and must "
-                    f"set if: steps.{prev_id}.outputs.proceed == 'true'"
-                )
-        if not _job_publishes_recheck(body):
-            # Only required if some other job depends on this one.
-            dependents = [
-                other for other, obody in jobs.items()
-                if other != name and _needs_job(obody, name)
-            ]
-            if dependents:
-                problems.append(
-                    f"{rel}: job {name!r} has dependents {dependents} and must "
+                    f"{rel}: job {source!r} has dependents {dependents} and must "
                     "publish outputs.proceed from steps.recheck.outputs.proceed"
                 )
-
-    recheck_jobs = [n for n, b in jobs.items() if "id: recheck" in b]
-    for name, body in jobs.items():
-        for src in recheck_jobs:
-            if name == src:
-                continue
-            if not _needs_job(body, src):
-                continue
-            if not _job_if_gated_on_need_proceed(body, src):
+        for name in dependents:
+            if not _needs_guard(jobs[name], source):
                 problems.append(
-                    f"{rel}: job {name!r} needs {src!r} (which has a recheck) and "
-                    f"must set if: needs.{src}.outputs.proceed == 'true' "
-                    "so it does not run after a skipped-in-job recheck"
+                    f"{rel}: job {name!r} needs {source!r} and must require "
+                    f"needs.{source}.outputs.proceed == 'true'"
                 )
     return problems
-
-
-def _steps(job_body: str) -> list[str]:
-    lines = job_body.splitlines()
-    start = None
-    for i, ln in enumerate(lines):
-        if ln.strip() == "steps:" or ln.strip().startswith("steps:"):
-            start = i + 1
-            break
-    if start is None:
-        return []
-    steps: list[list[str]] = []
-    current: list[str] = []
-    item_indent: int | None = None
-    for ln in lines[start:]:
-        raw = ln.replace("\t", "        ")
-        if not raw.strip():
-            if current:
-                current.append(ln)
-            continue
-        stripped = raw.lstrip(" ")
-        lead = len(raw) - len(stripped)
-        if stripped.startswith("- "):
-            if item_indent is None:
-                item_indent = lead
-            if lead == item_indent:
-                if current:
-                    steps.append(current)
-                current = [ln]
-                continue
-        if current:
-            current.append(ln)
-    if current:
-        steps.append(current)
-    return ["\n".join(s) for s in steps]
-
-
-def _step_id(step: str) -> str | None:
-    m = re.search(r"(?m)^\s+id:\s*(\S+)\s*$", step)
-    if m:
-        return m.group(1).strip().strip("'\"")
-    m = re.search(r"(?m)^\s*-\s+id:\s*(\S+)\s*$", step)
-    return m.group(1).strip().strip("'\"") if m else None
-
-
-def _step_gated_on_recheck(step: str) -> bool:
-    """True if the step's if: requires steps.recheck.outputs.proceed == true."""
-    # Job/step if: may be a folded scalar; search the step header (before run:/uses: blocks' bodies).
-    header = step.split("run:", 1)[0]
-    if_lines = []
-    capturing = False
-    for ln in header.splitlines():
-        if re.search(r"(?m)^\s+if:\s*", ln) or ln.lstrip().startswith("- if:"):
-            capturing = True
-            if_lines.append(ln.split("if:", 1)[1])
-            continue
-        if capturing:
-            if re.search(r"(?m)^\s+\w", ln) and not ln.strip().startswith("|") and not ln.strip().startswith(">"):
-                # next key
-                break
-            if_lines.append(ln)
-    expr = " ".join(s.strip() for s in if_lines)
-    return bool(
-        re.search(r"steps\.recheck\.outputs\.proceed\s*==\s*['\"]true['\"]", expr)
-    )
-
-
-def _job_publishes_recheck(job_body: str) -> bool:
-    # outputs: proceed: ${{ steps.recheck.outputs.proceed }}
-    head = job_body.split("steps:", 1)[0]
-    return bool(
-        re.search(r"steps\.recheck\.outputs\.proceed", head)
-        and re.search(r"(?m)^\s+outputs:\s*$", head)
-        and re.search(r"(?m)^\s+proceed:\s*", head)
-    )
-
-
-def _job_if_gated_on_need_proceed(job_body: str, src: str) -> bool:
-    head = job_body.split("steps:", 1)[0]
-    return bool(
-        re.search(
-            rf"needs\.{re.escape(src)}\.outputs\.proceed\s*==\s*['\"]true['\"]",
-            head,
-        )
-    )
-
-
-def _is_guard_caller(job_body: str) -> bool:
-    """True only for a job-level uses: of the reusable Shabbat guard."""
-    head = job_body.split("steps:", 1)[0]
-    return bool(re.search(r"(?m)^\s+uses:\s*\S*shabbat-guard\.yml\s*$", head))
-
-
-def _job_level_uses(job_body: str) -> bool:
-    head = job_body.split("steps:", 1)[0]
-    return bool(re.search(r"(?m)^\s+uses:\s*\S+", head))
-
-
-def _is_recheck_step(step: str) -> bool:
-    sid = _step_id(step)
-    return bool(sid and (sid == "recheck" or sid.startswith("recheck-")))
-
-
-def _step_does_git_push(step: str) -> bool:
-    # Catch both a bare `git push` in a block scalar and `run: git push`.
-    return bool(re.search(r"(?m)^\s*(?:-\s+)?(?:run:\s*)?git push\b", step))
-
-
-def _step_gated_on_recheck_id(step: str, step_id: str) -> bool:
-    header = step.split("run:", 1)[0]
-    compact = re.sub(r"\s+", "", header)
-    return (
-        f"steps.{step_id}.outputs.proceed=='true'" in compact
-        or f'steps.{step_id}.outputs.proceed=="true"' in compact
-    )
-
-
-def _needs_shabbat_guard(job_body: str) -> bool:
-    return bool(re.search(r"(?m)^\s+needs:\s*shabbat-guard\s*$", job_body)) or (
-        "needs:" in job_body and "shabbat-guard" in job_body
-    )
-
-
-def _needs_job(job_body: str, job_name: str) -> bool:
-    if re.search(rf"(?m)^\s+needs:\s*{re.escape(job_name)}\s*$", job_body):
-        return True
-    if "needs:" in job_body and re.search(rf"\b{re.escape(job_name)}\b", job_body):
-        return "uses:" not in job_body.split("needs:", 1)[0][-40:]
-    return False
-
-
-def _runs_on_is_not_plain_ubuntu(job_body: str) -> bool:
-    """True unless runs-on is exactly the scalar ubuntu-latest.
-
-    List forms (`[self-hosted, linux]`), mappings, fleet expressions, and
-    block scalars all require an on-runner recheck.
-    """
-    m = re.search(r"(?m)^(\s*)runs-on:\s*(.*)$", job_body)
-    if not m:
-        return False
-    rest = m.group(2).strip()
-    # Strip a trailing comment
-    if "#" in rest:
-        rest = rest.split("#", 1)[0].strip()
-    return rest != "ubuntu-latest"
 
 
 def main() -> int:
@@ -571,8 +411,11 @@ def main() -> int:
     for err in guard_sync_ok():
         problems.append(err)
     for wf in files:
-        for err in check_workflow_wiring(wf):
-            problems.append(err)
+        wiring_errors = check_workflow_wiring(wf)
+        if wiring_errors:
+            rel = f".github/workflows/{wf.name}: "
+            details = " | ".join(error.removeprefix(rel) for error in wiring_errors)
+            problems.append(rel + details)
     if problems:
         print()
         print("UNSAFE / failed checks:")

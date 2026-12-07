@@ -585,8 +585,9 @@ def main() -> int:
     return 0
 
 
-def _self_check_extract() -> None:
+def _self_check_extract() -> list[str]:
     """Guard against the quoted-only regex hole (unquoted YAML crons)."""
+    failures = []
     sample = """
 name: x
 on:
@@ -596,20 +597,24 @@ on:
 """
     got = extract_crons(sample)
     if "17 5 * * 6" not in got or "17 5 * * 1-5" not in got:
-        raise SystemExit(f"extract_crons missed unquoted/quoted crons: {got!r}")
+        failures.append(f"extract_crons missed unquoted/quoted crons: {got!r}")
     # `22/1` in the hour field is 22 and 23; Fri 23:00 UTC is the PDT window start.
     if 23 not in parse_field("22/1", 0, 23):
-        raise SystemExit("parse_field failed to expand 22/1 through the field max")
+        failures.append("parse_field failed to expand 22/1 through the field max")
     hits = fires_in_range("0 22/1 * * 5", LONG_START, datetime(2026, 3, 31, tzinfo=timezone.utc))
     pdt = [h for h in hits if in_window(h, PDT_START, PDT_END)]
     if not pdt:
-        raise SystemExit("expected 0 22/1 * * 5 to flag Fri 23:00 UTC in the PDT window")
+        failures.append("expected 0 22/1 * * 5 to flag Fri 23:00 UTC in the PDT window")
+
+    return failures
 
 
-def _self_check_wiring() -> None:
+def _self_check_wiring() -> list[str]:
     """Negative fixtures: a deploy job and a plain hosted job must not skip recheck."""
     import tempfile
+    from unittest.mock import patch
 
+    failures = []
     deploy_no_recheck = """
 name: pages
 on:
@@ -665,13 +670,13 @@ jobs:
 
     deploy_probs = _problems(deploy_no_recheck, "pages.yml")
     if not any("deploy" in p and "recheck" in p for p in deploy_probs):
-        raise SystemExit(
+        failures.append(
             "wiring check missed negative fixture: deploy job with no recheck: "
             f"{deploy_probs!r}"
         )
     plain_probs = _problems(plain_hosted_no_recheck, "clear_old_branches.yml")
     if not any("cleanup" in p and "recheck" in p for p in plain_probs):
-        raise SystemExit(
+        failures.append(
             "wiring check missed negative fixture: plain hosted job with no recheck: "
             f"{plain_probs!r}"
         )
@@ -697,7 +702,7 @@ jobs:
 """
     mention_probs = _problems(mention_not_caller, "pages.yml")
     if not any("build" in p and "recheck" in p for p in mention_probs):
-        raise SystemExit(
+        failures.append(
             "wiring check missed work job that mentions shabbat-guard.yml "
             f"but is not the caller: {mention_probs!r}"
         )
@@ -730,7 +735,7 @@ jobs:
 """
     push_probs = _problems(push_ungated, "pages.yml")
     if not any("git push" in p and "recheck-before-push" in p for p in push_probs):
-        raise SystemExit(
+        failures.append(
             "wiring check missed git push not gated on the fresh recheck: "
             f"{push_probs!r}"
         )
@@ -751,13 +756,217 @@ jobs:
 """
     uses_probs = _problems(uses_work, "pages.yml")
     if not any("work" in p and "uses" in p for p in uses_probs):
-        raise SystemExit(
+        failures.append(
             "wiring check missed job-level uses: work job: "
             f"{uses_probs!r}"
         )
 
+    guard = "steps.recheck.outputs.proceed == 'true'"
+    push_guard = "steps.recheck-before-push.outputs.proceed == 'true'"
+    job_guard = "needs.shabbat-guard.outputs.proceed == 'true'"
+    caller = """  shabbat-guard:
+    uses: ./.github/workflows/shabbat-guard.yml
+    permissions: {}
+"""
+    work_job = """  fixture-work:
+    runs-on: ubuntu-latest
+    steps:
+      - id: recheck
+        shell: bash
+        run: echo "proceed=true" >> "$GITHUB_OUTPUT"
+"""
+    work_step = f"""      - if: {guard}
+        run: echo work
+"""
+    unguarded_job = """  fixture-work:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo work
+"""
+    workflow = "name: wiring-fixture\non: push\njobs:\n"
+
+    def expect(label, src, *, problem_for=None, name="fixture.yml"):
+        problems = _problems(src, name)
+        if problem_for is None:
+            if problems:
+                failures.append(f"{label}: expected no wiring problems, got {problems!r}")
+        elif not any(problem_for in problem for problem in problems):
+            failures.append(f"{label}: expected a problem naming {problem_for}, got {problems!r}")
+
+    with patch.dict(sys.modules, {"yaml": None}):
+        # Include the caller so expression cases exercise the existing wiring path.
+        gated = {
+            "simple": guard,
+            "expression wrapper": "${{ " + guard + " }}",
+            "folded strip": f">-\n          github.event_name == 'push' &&\n          {guard}",
+            "folded": f">\n          {guard}",
+            "literal": f"|\n          github.event_name == 'push' &&\n          {guard}",
+            "literal strip": f"|-\n          {guard}",
+            "plain continuation": f"github.event_name == 'push' &&\n          {guard}",
+            "parenthesized disjunction": f"(a || b) && {guard}",
+            "always conjunction": f"always() && {guard}",
+            "double quoted": f'"{guard}"',
+            "single quoted": "'" + guard.replace("'", "''") + "'",
+            "trailing comment": f"{guard} # || always()",
+        }
+        ungated = {
+            "left disjunction": f"a || {guard}",
+            "right disjunction": f"{guard} || a",
+            "always": "always()",
+            "not cancelled": "${{ !cancelled() }}",
+            "success disjunction": f"success() || {guard}",
+            "negation": "${{ !(" + guard + ") }}",
+            "inequality": "steps.recheck.outputs.proceed != 'false'",
+            "false comparison": "steps.recheck.outputs.proceed == 'false'",
+            "wrong step": "steps.other.outputs.proceed == 'true'",
+            "guard inside a string": "contains('steps.recheck.outputs.proceed == ''true''', github.ref)",
+            "guard inside a comment": f"always() # {guard}",
+            "folded disjunction": f">-\n          ({guard}\n          || always())",
+        }
+        for expected_gated, cases in ((True, gated), (False, ungated)):
+            for label, expr in cases.items():
+                expect(
+                    f"A step {label} ({'gated' if expected_gated else 'ungated'})",
+                    workflow + caller + work_job + f"      - if: {expr}\n        run: echo work\n",
+                    problem_for=None if expected_gated else "fixture-work",
+                )
+
+        self_hosted_job = work_job.replace("runs-on: ubuntu-latest", "runs-on: self-hosted")
+        for label, expr, problem_for in (
+            ("folded conjunction", f">-\n      github.repository == 'x' &&\n      {job_guard}", None),
+            ("disjunction", f"{job_guard} || always()", "fixture-work"),
+        ):
+            job = self_hosted_job.replace(
+                "    steps:", f"    needs: shabbat-guard\n    if: {expr}\n    steps:"
+            )
+            expect(f"A job {label}", workflow + caller + job + work_step, problem_for=problem_for)
+
+        push_recheck = f"""      - id: recheck-before-push
+        if: {guard}
+        shell: bash
+        run: echo "proceed=true" >> "$GITHUB_OUTPUT"
+"""
+        for label, expr, problem_for in (
+            ("fresh recheck conjunction", f"{guard} && {push_guard}", None),
+            ("fresh recheck bypass", f"{guard} && ({push_guard} || always())", "fixture-work"),
+        ):
+            expect(
+                f"A push {label}",
+                workflow + caller + work_job + push_recheck + f"      - if: {expr}\n        run: git push\n",
+                problem_for=problem_for,
+            )
+
+        for trigger in (
+            "\n  push:",
+            "\n  pull_request:",
+            "\n  pull_request_target:",
+            "\n  issues:",
+            " [push, pull_request]",
+            " push",
+            " [workflow_dispatch, issue_comment]",
+        ):
+            expect(
+                f"B event trigger {trigger.strip()!r}",
+                f"name: wiring-fixture\non:{trigger}\njobs:\n" + unguarded_job,
+                problem_for="fixture-work",
+            )
+
+        two_events = workflow.replace("on: push", "on:\n  push:\n  pull_request:")
+        good_push = f"      - if: {guard} && {push_guard}\n        run: git push\n"
+        expect("B guarded push and pull_request", two_events + work_job + push_recheck + good_push)
+        expect(
+            "B push recheck is not adjacent",
+            two_events + work_job + push_recheck + work_step + good_push,
+            problem_for="fixture-work",
+        )
+        expect(
+            "B push reuses first recheck",
+            workflow + work_job + f"      - if: {guard}\n        run: git push\n",
+            problem_for="fixture-work",
+        )
+        expect(
+            "B recheck is missing bash shell",
+            workflow + work_job.replace("        shell: bash\n", "") + work_step,
+            problem_for="fixture-work",
+        )
+        expect(
+            "B later step is ungated",
+            workflow + work_job + "      - run: echo work\n",
+            problem_for="fixture-work",
+        )
+        for trigger in ("workflow_dispatch", "workflow_call"):
+            expect(
+                f"B {trigger}-only exemption",
+                workflow.replace("on: push", f"on: {trigger}")
+                + "# Mentions shabbat-guard.yml without calling it.\n" + unguarded_job,
+            )
+        expect(
+            "B reusable guard exemption",
+            workflow.replace("on: push", "on: workflow_call\npermissions: {}") + unguarded_job,
+            name="shabbat-guard.yml",
+        )
+        expect(
+            "B self-hosted push without caller or needs",
+            workflow + self_hosted_job + work_step,
+            problem_for="fixture-work",
+        )
+        wired_job = self_hosted_job.replace(
+            "    steps:", f"    needs: shabbat-guard\n    if: {job_guard}\n    steps:"
+        )
+        expect("B fully wired self-hosted push", workflow + caller + wired_job + work_step)
+        expect(
+            "B self-hosted push has caller but does not need it",
+            workflow + caller + wired_job.replace("    needs: shabbat-guard\n", "") + work_step,
+            problem_for="fixture-work",
+        )
+        expect(
+            "B self-hosted caller without empty permissions",
+            workflow + caller.replace("    permissions: {}\n", "") + wired_job + work_step,
+            problem_for="shabbat-guard",
+        )
+
+    return failures
+
+
+def _self_check_main() -> list[str]:
+    """Exercise the real scanner against a temporary workflows directory."""
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+
+    workflow = """name: scanner-fixture
+on: push
+jobs:
+  first:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo work
+"""
+    failures = []
+    with TemporaryDirectory() as td:
+        workflows = Path(td)
+        (workflows / "unguarded.yml").write_text(
+            workflow + workflow[workflow.index("  first:"):].replace("first:", "second:")
+        )
+        (workflows / "unguarded.yaml").write_text(workflow)
+        (workflows / "manual.yml").write_text(workflow.replace("on: push", "on: workflow_dispatch"))
+        output = StringIO()
+        with patch.object(sys.modules[__name__], "WF_DIR", workflows), redirect_stdout(output):
+            status = main()
+        if status != 1:
+            failures.append(f"C main scan: expected exit 1 for event workflows, got {status}")
+        for name in ("unguarded.yml", "unguarded.yaml", "manual.yml"):
+            count = sum(f".github/workflows/{name}:" in line for line in output.getvalue().splitlines())
+            expected = int(name != "manual.yml")
+            if count != expected:
+                failures.append(f"C main scan: expected {expected} problem line(s) for {name}, got {count}")
+    return failures
+
 
 if __name__ == "__main__":
-    _self_check_extract()
-    _self_check_wiring()
-    raise SystemExit(main())
+    self_check_failures = _self_check_extract() + _self_check_wiring() + _self_check_main()
+    for failure in self_check_failures:
+        print(f"FAIL self-check: {failure}")
+    main_status = main()
+    raise SystemExit(1 if self_check_failures or main_status else 0)

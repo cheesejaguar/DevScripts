@@ -20,7 +20,10 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from wiring import EMPTY, field_value, gated, mapping, names, sequence
+from wiring import (
+    EMPTY, field_value, gated, job_fields, mapping, names, runs_git_push,
+    step_fields, workflow_yaml_supported,
+)
 
 # Walk up from this file to the repo root (look for .git or .github).
 HERE = Path(__file__).resolve().parent
@@ -236,6 +239,12 @@ def strip_script(text: str) -> str:
     return "\n".join(lines)
 
 
+GUARD_BLOCK = re.compile(
+    r"^[ \t]*# BEGIN SHABBAT_GUARD[ \t]*\n(.*?)^[ \t]*# END SHABBAT_GUARD[ \t]*$",
+    re.M | re.S,
+)
+
+
 def guard_sync_ok() -> list[str]:
     """If a reusable guard workflow inlines the script, it must match guard.sh."""
     errors: list[str] = []
@@ -247,11 +256,7 @@ def guard_sync_ok() -> list[str]:
         text = wf.read_text()
         if "BEGIN SHABBAT_GUARD" not in text:
             continue
-        chunks = re.findall(
-            r"BEGIN SHABBAT_GUARD\s*\n(.*?)# END SHABBAT_GUARD",
-            text,
-            flags=re.S,
-        )
+        chunks = GUARD_BLOCK.findall(text)
         if not chunks:
             errors.append(f"{wf.name}: found BEGIN SHABBAT_GUARD but no matching END")
             continue
@@ -277,7 +282,6 @@ def guard_sync_ok() -> list[str]:
 GUARD_WORKFLOW = "./.github/workflows/shabbat-guard.yml"
 HOSTED_RUNNER = re.compile(r"(?:ubuntu|windows|macos)-(?:latest|[0-9.]+)(?:-arm)?")
 STEP_GUARD = "steps.recheck.outputs.proceed == 'true'"
-PUSH = re.compile(r"(?m)(?:^|[;&|])\s*git[ \t]+push\b")
 
 
 def _needs_guard(job, predecessor):
@@ -292,9 +296,7 @@ def check_workflow_wiring(wf: Path) -> list[str]:
     """Check runner and dependency gates for event-triggered workflows."""
     rel = f".github/workflows/{wf.name}"
     workflow = mapping(wf.read_text().splitlines())
-    jobs = {name: mapping(field.lines) for name, field in mapping(
-        workflow.get("jobs", EMPTY).lines
-    ).items()}
+    jobs = job_fields(workflow)
     if wf.name == "shabbat-guard.yml":
         problems = []
         for name, job in jobs.items():
@@ -329,7 +331,7 @@ def check_workflow_wiring(wf: Path) -> list[str]:
                     "job-level if on needs.shabbat-guard.outputs.proceed == 'true'"
                 )
 
-        steps = [mapping(lines) for lines in sequence(job.get("steps", EMPTY).lines)]
+        steps = step_fields(job)
         if not steps and field_value(job, "uses"):
             problems.append(f"{label} uses a reusable workflow and cannot recheck on its runner")
             continue
@@ -342,7 +344,7 @@ def check_workflow_wiring(wf: Path) -> list[str]:
         for index, step in enumerate(steps, start=1):
             if index > 1 and not gated(step, STEP_GUARD):
                 problems.append(f"{label} step {index} must require {STEP_GUARD}")
-            if not PUSH.search(field_value(step, "run")):
+            if not runs_git_push(field_value(step, "run")):
                 continue
             previous = steps[index - 2] if index > 1 else {}
             previous_id = field_value(previous, "id")
@@ -411,9 +413,27 @@ def main() -> int:
     for err in guard_sync_ok():
         problems.append(err)
     for wf in files:
+        rel = f".github/workflows/{wf.name}: "
+        text = wf.read_text()
+        workflow = mapping(text.splitlines())
+        jobs = job_fields(workflow)
+        if not workflow_yaml_supported(text, workflow, jobs):
+            problems.append(rel + "unsupported YAML form for the Shabbat check")
+            continue
+
         wiring_errors = check_workflow_wiring(wf)
+        for name, job in jobs.items():
+            for step in step_fields(job):
+                step_id = field_value(step, "id")
+                if step_id == "recheck" or step_id.startswith("recheck-"):
+                    run = step.get("run", EMPTY)
+                    if not (GUARD_BLOCK.search("\n".join(run.lines))
+                            and GUARD_BLOCK.search(field_value(step, "run"))):
+                        wiring_errors.append(
+                            f"{rel}job {name!r} step {step_id!r} "
+                            "must contain the Shabbat guard markers"
+                        )
         if wiring_errors:
-            rel = f".github/workflows/{wf.name}: "
             details = " | ".join(error.removeprefix(rel) for error in wiring_errors)
             problems.append(rel + details)
     if problems:
@@ -768,6 +788,41 @@ jobs:
             problem_for="shabbat-guard",
         )
 
+    for operator in ("<", ">", "<=", ">="):
+        expect(
+            f"Comparison {operator} preserves the recheck gate",
+            workflow + work_job
+            + f"      - if: (github.run_number {operator} 0) && {guard}\n        run: echo work\n",
+        )
+
+    for command in (
+        "git -C dir push",
+        "if true; then git push; fi",
+        "true && git push",
+        "false || git push",
+    ):
+        expect(
+            f"Push needs a fresh recheck for {command!r}",
+            workflow + work_job + f"      - if: {guard}\n        run: |\n          {command}\n",
+            problem_for="immediately preceded",
+        )
+        expect(
+            f"Fresh recheck permits {command!r}",
+            workflow + work_job + push_recheck
+            + f"      - if: {guard} && {push_guard}\n        run: |\n          {command}\n",
+        )
+    for command in (
+        'echo "git push disabled"',
+        '# git push',
+        'echo "disabled; git push"',
+        '# disabled; git push',
+        'echo disabled # comment; git push',
+    ):
+        expect(
+            f"Push mention is inert in {command!r}",
+            workflow + work_job + f"      - if: {guard}\n        run: |\n          {command}\n",
+        )
+
     return failures
 
 
@@ -804,6 +859,50 @@ jobs:
             expected = int(name != "manual.yml")
             if count != expected:
                 failures.append(f"C main scan: expected {expected} problem line(s) for {name}, got {count}")
+    recheck = workflow.replace(
+        "      - run: echo work",
+        '      - id: recheck\n        shell: bash\n        run: echo "proceed=true" >> "$GITHUB_OUTPUT"',
+    )
+    unsupported = "unsupported YAML form for the Shabbat check"
+    cases = [
+        ("unmarked recheck", recheck, "must contain the Shabbat guard markers", True),
+        (
+            "unmarked fresh recheck in a manual workflow",
+            recheck.replace("on: push", "on: workflow_dispatch").replace("id: recheck", "id: recheck-push"),
+            "must contain the Shabbat guard markers",
+            True,
+        ),
+        (
+            "flow jobs",
+            "name: scanner-fixture\non: push\njobs: {first: {runs-on: ubuntu-latest}}\n",
+            unsupported,
+            True,
+        ),
+        ("escaped on key", workflow.replace("on:", r'"o\x6e":'), unsupported, True),
+    ]
+    try:
+        import yaml
+    except ImportError:
+        pass
+    else:
+        cases.extend((
+            ("PyYAML job mismatch", workflow.replace("first:", r'"f\x69rst":'), unsupported, False),
+            ("PyYAML trigger mismatch", workflow.replace("on: push", r'on: ["p\x75sh"]'), unsupported, False),
+        ))
+
+    for label, src, diagnostic, without_yaml in cases:
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "fixture.yml").write_text(src)
+            output = StringIO()
+            with (patch.multiple(sys.modules[__name__], ROOT=root, WF_DIR=workflows),
+                  patch.dict(sys.modules, {"yaml": None} if without_yaml else {}),
+                  redirect_stdout(output)):
+                status = main()
+        if status != 1 or diagnostic not in output.getvalue():
+            failures.append(f"C {label}: expected exit 1 with {diagnostic!r}, got exit {status}")
     return failures
 
 

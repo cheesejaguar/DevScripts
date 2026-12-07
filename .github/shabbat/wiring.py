@@ -163,12 +163,104 @@ def names(fields, key):
     return {value.strip()}
 
 
+def job_fields(workflow):
+    return {
+        name: mapping(field.lines)
+        for name, field in mapping(workflow.get("jobs", EMPTY).lines).items()
+    }
+
+
+def step_fields(job):
+    return [mapping(item) for item in sequence(job.get("steps", EMPTY).lines)]
+
+
+def block_mapping_supported(lines):
+    entries = [line for line in lines if content(line)]
+    level = min((indent(line) for line in entries), default=0)
+    return all(KEY.match(line) for line in entries if indent(line) == level)
+
+
+def workflow_yaml_supported(text, workflow, jobs):
+    """Reject workflow structure the line reader cannot represent."""
+    jobs_field = workflow.get("jobs", EMPTY)
+    if (not block_mapping_supported(text.splitlines()) or uncomment(jobs_field.value)
+            or not block_mapping_supported(jobs_field.lines)):
+        return False
+
+    for job in jobs.values():
+        steps = job.get("steps", EMPTY)
+        if (uncomment(steps.value)
+                or any(not block_mapping_supported(item) for item in sequence(steps.lines))):
+            return False
+
+    try:
+        import yaml
+    except ImportError:
+        return True
+
+    try:
+        # BaseLoader preserves YAML keys such as "on" as strings.
+        parsed = yaml.load(text, Loader=yaml.BaseLoader)
+    except yaml.YAMLError:
+        return False
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("jobs"), dict):
+        return False
+    triggers = parsed.get("on", [])
+    if isinstance(triggers, str):
+        triggers = [triggers]
+    return (
+        isinstance(triggers, (list, dict))
+        and all(isinstance(trigger, str) for trigger in triggers)
+        and set(triggers) == names(workflow, "on")
+        and parsed["jobs"].keys() == jobs.keys()
+    )
+
+
+# Keep quoted words intact and consume comments before scanning command separators.
+SHELL_TOKEN = re.compile(
+    r"""(?P<comment>\#[^\n]*)|(?P<separator>[\n;&|()]+)|(?P<word>"""
+    r"""(?:'[^']*'|"(?:[^"\\]|\\.)*"|\\.|[^\s;&|()'"\\])+)|[^ \t\r]""",
+    re.DOTALL,
+)
+COMMAND_PREFIXES = {"if", "then", "elif", "else", "while", "until", "do", "!", "{", "command", "exec"}
+GIT_OPTIONS_WITH_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"}
+
+
+def runs_git_push(script):
+    """Find direct git push commands in shell command lists."""
+    command_start = True
+    git_options = None
+    for token in SHELL_TOKEN.finditer(script.replace("\\\n", "")):
+        if token["comment"]:
+            continue
+        if token["separator"]:
+            command_start = True
+            git_options = None
+            continue
+        word = token[0]
+        if command_start:
+            if word in COMMAND_PREFIXES or re.match(r"[a-zA-Z_]\w*=", word):
+                continue
+            git_options = word.strip("'\x22").rsplit("/", 1)[-1] == "git"
+            command_start = False
+        elif git_options == "value":
+            git_options = True
+        elif git_options:
+            if word.strip("'\x22") == "push":
+                return True
+            if word in GIT_OPTIONS_WITH_VALUE:
+                git_options = "value"
+            elif not word.startswith("-"):
+                git_options = False
+    return False
+
+
 TOKEN = re.compile(
-    r"""\s*(\|\||&&|==|!=|[!(),.\[\]]|'(?:[^']|'')*'|"""
+    r"""\s*(\|\||&&|==|!=|<=|>=|[<>!(),.\[\]]|'(?:[^']|'')*'|"""
     r"""-?(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|[A-Za-z_*][\w-]*)"""
 )
 IDENTIFIER = re.compile(r"[A-Za-z_*][\w-]*$")
-PRECEDENCE = {"||": 1, "&&": 2, "==": 3, "!=": 3}
+PRECEDENCE = {"||": 1, "&&": 2, "==": 3, "!=": 3, "<": 4, ">": 4, "<=": 4, ">=": 4}
 
 
 class Expression:

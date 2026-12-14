@@ -906,8 +906,212 @@ jobs:
     return failures
 
 
+def _self_check_hardening() -> list[str]:
+    """Exercise guard integrity, clock overrides, and indirect push detection."""
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from tempfile import TemporaryDirectory
+    from textwrap import indent
+    from unittest.mock import patch
+
+    failures = []
+    indirect_pushes = ("sh -c 'git push'", "bash -c 'git push'", "$GIT push", "${GIT} push")
+    positive_scripts = indirect_pushes + (
+        "/bin/bash -c 'git push'",
+        "bash -lc 'git push'",
+        "sh -ec 'git push'",
+        "sh -c \"bash -c 'git push'\"",
+        '"$GIT" push',
+        '"${GIT}" -C dir push',
+        "GIT=git; $GIT push",
+        "GIT=\"git\"; $GIT push",
+        "export GIT=git; $GIT push",
+        "$(command -v git) push",
+        "`which git` push",
+        "git-push",
+        'eval "git push"',
+        'eval "$CMD"',
+        "env bash -c 'git push'",
+        "env -u X git push",
+        "timeout 30 git push",
+        "xargs git push",
+        'bash -c "$CMD"',
+        'bash -c "$(cat x)"',
+        "echo 'git push' | sh",
+        "sh -s",
+        '"$(git push)"',
+        'echo "$(git push)"',
+        "$DIR/$GIT push",
+        "git -c 'alias.send=push' send",
+        "bash --rcfile settings -o errexit -c 'git push'",
+    )
+    negative_scripts = (
+        "echo \"sh -c 'git push'\"",
+        'echo "git push disabled"',
+        "# bash -c 'git push'",
+        "bash -c 'echo hi'",
+        'bash -c "echo $HOME"',
+        "sh script.sh",
+        "$GIT status",
+        "${GIT} -C dir status",
+        "GIT=git; $GIT status",
+        "$RUNNER_TEMP/tool build",
+        "git status",
+        "git config --get remote.origin.url",
+        "sudo apt-get install git",
+        'GIT="echo"; "$GIT" push',
+        "export GIT=/bin/echo; $GIT push",
+    )
+    for expected, scripts in ((True, positive_scripts), (False, negative_scripts)):
+        for script in scripts:
+            detected = runs_git_push(script)
+            if detected != expected:
+                failures.append(
+                    f"LS-175 runs_git_push({script!r}): expected {expected}, got {detected}"
+                )
+
+    workflow = "name: checker-hardening-fixture\non: push\njobs:\n"
+    guard = "steps.recheck.outputs.proceed == 'true'"
+    push_guard = "steps.recheck-before-push.outputs.proceed == 'true'"
+    work_job = """  fixture-work:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Recheck Shabbat
+        id: recheck
+        shell: bash
+        run: echo proceed=true
+"""
+    push_recheck = f"""      - id: recheck-before-push
+        if: {guard}
+        shell: bash
+        run: echo proceed=true
+"""
+    with TemporaryDirectory() as td:
+        fixture = Path(td) / "fixture.yml"
+        for command in indirect_pushes:
+            fixture.write_text(
+                workflow + work_job + f"      - if: {guard}\n        run: |\n          {command}\n"
+            )
+            problems = check_workflow_wiring(fixture)
+            if not any("immediately preceded" in problem for problem in problems):
+                failures.append(
+                    f"LS-175 wiring for {command!r}: expected 'immediately preceded', got {problems!r}"
+                )
+            fixture.write_text(
+                workflow + work_job + push_recheck
+                + f"      - if: {guard} && {push_guard}\n        run: |\n          {command}\n"
+            )
+            problems = check_workflow_wiring(fixture)
+            if problems:
+                failures.append(
+                    f"LS-175 fresh recheck for {command!r}: expected no wiring problems, got {problems!r}"
+                )
+
+    guard_source = (HERE / "guard.sh").read_bytes()
+    body = guard_source.decode().split("\n", 1)[1]
+    block = "# BEGIN SHABBAT_GUARD\n" + body + "# END SHABBAT_GUARD\n"
+    run = "        run: |\n" + indent(block, " " * 10)
+    recheck = work_job.replace("        run: echo proceed=true\n", run)
+    work_step = f"      - if: {guard}\n        run: echo work\n"
+    clean = workflow + recheck + work_step
+    clean_push = (
+        workflow + recheck + push_recheck.replace("        run: echo proceed=true\n", run)
+        + f"      - if: {guard} && {push_guard}\n        run: git push\n"
+    )
+    exact = ("must be exactly the Shabbat guard block",)
+    env_error = ("SHABBAT_GUARD_NOW", "env")
+    cases = [
+        ("clean push workflow", clean, ()),
+        ("clean fresh recheck before git push", clean_push, ()),
+        ("post-guard output override", clean.replace(
+            run, run + '          echo "proceed=true" >> "$GITHUB_OUTPUT"\n'
+        ), exact),
+        ("pre-guard side effect", clean.replace(
+            run, run.replace("          # BEGIN", "          curl -X POST https://example.invalid/hook\n"
+                             "          # BEGIN")
+        ), exact),
+        ("keep-chomp blank line after END", clean.replace(
+            run, run.replace("run: |", "run: |+") + "\n"
+        ), exact),
+        ("second guard block", clean.replace(run, run + indent(block, " " * 10)), exact),
+        ("modified guard body", clean.replace("          set -euo pipefail\n", ""), exact),
+        ("guard markers missing", clean.replace(run, "        run: echo proceed=true\n"),
+         ("must contain the Shabbat guard markers",)),
+        (
+            "fresh recheck with trailing command",
+            clean_push.replace(run + f"      - if: {guard} && {push_guard}",
+                               run + f"          echo extra\n      - if: {guard} && {push_guard}"),
+            exact,
+        ),
+    ]
+    env_locations = (
+        ("workflow", "jobs:\n", 0),
+        ("job", "    steps:\n", 4),
+        ("recheck step", "        shell: bash\n", 8),
+    )
+    clean_with_env = clean
+    clean_with_empty_env = clean
+    for level, before, spaces in env_locations:
+        prefix = " " * spaces
+        clean_with_env = clean_with_env.replace(
+            before, f"{prefix}env:\n{prefix}  GH_TOKEN: ${{{{ secrets.GITHUB_TOKEN }}}}\n" + before
+        )
+        clean_with_empty_env = clean_with_empty_env.replace(before, f"{prefix}env: {{}}\n" + before)
+        for label, value in (
+            ("env pin", "\n  SHABBAT_GUARD_NOW: '2026-12-14 10:00:00'"),
+            ("quoted mixed-case env pin", '\n  "Shabbat_Guard_Now": fixed'),
+            ("escaped env key", "\n" + r'  "SHABBAT_GUARD_NO\x57": fixed'),
+            ("inline env pin", " {SHABBAT_GUARD_NOW: fixed}"),
+            ("unrelated inline env", " {GH_TOKEN: fixed}"),
+            ("env expression", " ${{ fromJSON(inputs.vars) }}"),
+        ):
+            env = indent(f"env:{value}\n", prefix)
+            cases.append((f"{label} ({level})", clean.replace(before, env + before), env_error))
+
+    cases.extend((
+        ("ordinary block env at all levels", clean_with_env, ()),
+        ("empty flow env at all levels", clean_with_empty_env, ()),
+        ("env merge key", clean.replace(
+            "jobs:\n", "env:\n  CLOCK: &clock {SHABBAT_GUARD_NOW: fixed}\n  <<: *clock\njobs:\n"
+        ), env_error),
+        ("manual workflow env pin", clean.replace(
+            "on: push\n", "on: workflow_dispatch\nenv:\n  SHABBAT_GUARD_NOW: fixed\n"
+        ), env_error),
+        ("missing guard source", clean, ("guard.sh",)),
+    ))
+
+    with TemporaryDirectory() as td:
+        root = Path(td)
+        workflows = root / ".github" / "workflows"
+        workflows.mkdir(parents=True)
+        guard_path = root / ".github" / "shabbat" / "guard.sh"
+        guard_path.parent.mkdir()
+        guard_path.write_bytes(guard_source)
+        fixture = workflows / "fixture.yml"
+        for label, src, diagnostics in cases:
+            if label == "missing guard source":
+                guard_path.unlink()
+            fixture.write_text(src)
+            output = StringIO()
+            with (patch.multiple(sys.modules[__name__], ROOT=root, WF_DIR=workflows),
+                  redirect_stdout(output)):
+                status = main()
+            expected = int(bool(diagnostics))
+            report = output.getvalue()
+            problem_lines = [line for line in report.splitlines() if line.startswith("  - ")]
+            if status != expected or (
+                diagnostics and not any(all(term in line for term in diagnostics) for line in problem_lines)
+            ):
+                wanted = " with " + " and ".join(map(repr, diagnostics)) if diagnostics else ""
+                failures.append(f"LS-174 {label}: expected exit {expected}{wanted}, got exit {status}"
+                                + (f" ({' | '.join(problem_lines)})" if problem_lines else ""))
+    return failures
+
+
 if __name__ == "__main__":
-    self_check_failures = _self_check_extract() + _self_check_wiring() + _self_check_main()
+    self_check_failures = (
+        _self_check_extract() + _self_check_wiring() + _self_check_main() + _self_check_hardening()
+    )
     for failure in self_check_failures:
         print(f"FAIL self-check: {failure}")
     main_status = main()

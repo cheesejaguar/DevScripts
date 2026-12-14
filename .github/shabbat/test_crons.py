@@ -1221,10 +1221,180 @@ def _self_check_review() -> list[str]:
     return failures
 
 
+def _self_check_scotty_r1() -> list[str]:
+    """Exercise shell push detection and decoded workflow clock overrides."""
+    from contextlib import nullcontext, redirect_stdout
+    from io import StringIO
+    from tempfile import TemporaryDirectory
+    from textwrap import indent
+    from unittest.mock import patch
+
+    failures = []
+    script_cases = (
+        ("M1", True, (
+            "2>&1 git push",
+            ">/dev/null git push",
+            ">/dev/null 2>&1 git push",
+            "A=1 >/dev/null git push",
+            "&>/dev/null git push",
+            "git 2>&1 push",
+            "git push >/dev/null",
+        )),
+        ("M1", False, (
+            "2>&1 git status",
+            ">/dev/null git status",
+            "git status 2>&1",
+            "echo 'git push' > /tmp/x",
+        )),
+        ("M2", True, (
+            "echo 'git push' | bash -",
+            "echo 'git push' | sh -",
+            "echo 'git push' | bash -s --",
+            "echo 'git push' | bash /dev/stdin",
+            "echo 'git push' | bash /dev/fd/0",
+            "echo 'git push' | bash /proc/self/fd/0",
+            "echo 'git push' | bash -s",
+            "sh /dev/stdin <<EOF\ngit push\nEOF",
+            "bash -s <<EOF\ngit push\nEOF",
+            "bash -xs <<EOF\ngit push\nEOF",
+            "sh -s",
+        )),
+        ("M2", False, (
+            "bash -c 'echo hi' 2>&1",
+            "echo x | bash script.sh",
+            "bash script.sh > log",
+            "curl x | bash -c 'echo hi'",
+        )),
+        ("M3", True, (
+            "$SH -c 'git push'",
+            "$SHELL -c 'git push'",
+            "$SHELL <<< 'git push'",
+            "echo 'git push' | $SHELL",
+            '"${SH:-bash}" -c \'git push\'',
+            "${GIT:-git} push",
+            "${GIT:-/usr/bin/git} push",
+            "CMD='git push'; $CMD",
+            "GIT='git push'; $GIT",
+            "SH=bash; $SH -c 'git push'",
+            "A=git; B=push; $A $B",
+            "git $SUB",
+            "git ${SUB:-push}",
+            "SUB=push; git $SUB",
+        )),
+        ("M3", False, (
+            "$GIT status",
+            "${GIT} -C dir status",
+            "GIT=git; $GIT status",
+            "$RUNNER_TEMP/tool build",
+            "${GIT:-git} status",
+            "$DIR/tool status",
+            'git -C "$dir" status',
+            'git commit -m "$msg"',
+            "FOO=$(git status)",
+        )),
+        ("M4", True, (
+            "git $'push'",
+            'git $"push"',
+            r"git $'\x70ush'",
+            "$'git' push",
+            r"$'\x67it' push",
+            "git -C dir $'push'",
+            "bash -c $'git push'",
+            r"bash -c $'git\npush'",
+        )),
+        ("M4", False, (
+            "git $'status'",
+            'git $"status"',
+            r"git commit -m $'a\nb'",
+        )),
+    )
+    for issue, expected, scripts in script_cases:
+        for script in scripts:
+            detected = runs_git_push(script)
+            if detected != expected:
+                failures.append(f"{issue} runs_git_push({script!r}): expected {expected}, got {detected}")
+
+    guard_source = (HERE / "guard.sh").read_bytes()
+    block = "# BEGIN SHABBAT_GUARD\n" + guard_source.decode().split("\n", 1)[1] + "# END SHABBAT_GUARD\n"
+    run = "        run: |\n" + indent(block, " " * 10)
+    guard = "steps.recheck.outputs.proceed == 'true'"
+    clean = (
+        "name: scotty-r1-fixture\non: push\njobs:\n  work:\n    runs-on: ubuntu-latest\n    steps:\n"
+        "      - id: recheck\n        shell: bash\n" + run
+    )
+    fresh = f"      - id: recheck-before-push\n        if: {guard}\n        shell: bash\n" + run
+    escaped_key = r'"SHABBAT_GUARD_NO\x57"'
+    container = "    container:\n      image: ubuntu\n"
+    services = "    services:\n      db:\n        image: postgres\n"
+    container_block = container + f"      env:\n        {escaped_key}: x\n"
+    services_block = services + f"        env:\n          {escaped_key}: x\n"
+    env_cases = (
+        ("container block env", container_block, True),
+        ("container flow env", container + f"      env: {{{escaped_key}: x}}\n", True),
+        ("container split-line key", container + '      env:\n        ? "SHABBAT_GUARD_NO\\\n'
+         + r'          \x57"' + "\n        : x\n", True),
+        ("service block env", services_block, True),
+        ("container env anchor and merge", f"x-env: &e {{{escaped_key}: x}}\n", True),
+        ("container ordinary env", container + "      env:\n        ORDINARY_KEY: x\n", False),
+        ("container empty env", container + "      env: {}\n", False),
+    )
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+
+    with TemporaryDirectory() as td:
+        root = Path(td)
+        workflows = root / ".github" / "workflows"
+        workflows.mkdir(parents=True)
+        (root / ".github" / "shabbat").mkdir()
+        (root / ".github" / "shabbat" / "guard.sh").write_bytes(guard_source)
+        fixture = workflows / "fixture.yml"
+        for issue, script in (("M1", "2>&1 git push"), ("M2", "bash -"),
+                              ("M3", "${GIT:-git} push"), ("M4", "git $'push'")):
+            fixture.write_text(clean + f"      - if: {guard}\n        run: |\n          {script}\n")
+            problems = check_workflow_wiring(fixture)
+            if not any("immediately preceded" in problem for problem in problems):
+                failures.append(f"{issue} wiring ({script!r}): expected 'immediately preceded', got {problems!r}")
+            fixture.write_text(
+                clean + fresh + f"      - if: {guard} && steps.recheck-before-push.outputs.proceed == 'true'\n"
+                f"        run: |\n          {script}\n"
+            )
+            problems = check_workflow_wiring(fixture)
+            if problems:
+                failures.append(f"{issue} wiring ({script!r}) with fresh recheck: expected no problems, got {problems!r}")
+
+        for blocked in (False, True):
+            if not blocked and yaml is None:
+                continue
+            cases = env_cases if not blocked else (env_cases[0], env_cases[3], *env_cases[-2:])
+            for label, env, forbidden in cases:
+                if label == "container env anchor and merge":
+                    src = env + clean.replace("    steps:\n", container + "      env:\n        <<: *e\n    steps:\n", 1)
+                else:
+                    src = clean.replace("    steps:\n", env + "    steps:\n", 1)
+                fixture.write_text(src)
+                output = StringIO()
+                yaml_context = patch.dict(sys.modules, {"yaml": None}) if blocked else nullcontext()
+                with (yaml_context, patch.multiple(sys.modules[__name__], ROOT=root, WF_DIR=workflows),
+                      redirect_stdout(output)):
+                    status = main()
+                lines = [line for line in output.getvalue().splitlines() if line.startswith("  - ")]
+                expected = int(forbidden)
+                if status != expected or (forbidden and not any(
+                    "SHABBAT_GUARD_NOW" in line and "env" in line for line in lines
+                )):
+                    mode = "without PyYAML" if blocked else "with PyYAML"
+                    diagnostic = " with SHABBAT_GUARD_NOW and env on one diagnostic line" if forbidden else ""
+                    failures.append(f"M5 {label} {mode}: expected exit {expected}{diagnostic}, "
+                                    f"got exit {status} with {lines!r}")
+    return failures
+
+
 if __name__ == "__main__":
     self_check_failures = (
         _self_check_extract() + _self_check_wiring() + _self_check_main() + _self_check_hardening()
-        + _self_check_review()
+        + _self_check_review() + _self_check_scotty_r1()
     )
     for failure in self_check_failures:
         print(f"FAIL self-check: {failure}")

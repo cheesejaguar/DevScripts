@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from wiring import (
-    EMPTY, field_value, gated, job_fields, mapping, names, runs_git_push,
+    EMPTY, env_clock_problems, field_value, gated, job_fields, mapping, names, runs_git_push,
     step_fields, workflow_yaml_supported,
 )
 
@@ -344,7 +344,14 @@ def check_workflow_wiring(wf: Path) -> list[str]:
         for index, step in enumerate(steps, start=1):
             if index > 1 and not gated(step, STEP_GUARD):
                 problems.append(f"{label} step {index} must require {STEP_GUARD}")
-            if not runs_git_push(field_value(step, "run")):
+            script = field_value(step, "run")
+            step_id = field_value(step, "id")
+            if step_id == "recheck" or step_id.startswith("recheck-"):
+                # main() requires recheck steps to be exactly the sync-checked guard
+                # block, whose guard.sh body (eval of its own date output) is trusted.
+                # Anything outside the block in a recheck step is still scanned here.
+                script = GUARD_BLOCK.sub("", script)
+            if not runs_git_push(script):
                 continue
             previous = steps[index - 2] if index > 1 else {}
             previous_id = field_value(previous, "id")
@@ -410,13 +417,18 @@ def main() -> int:
                 )
             else:
                 print(f"SAFE  {rel}  cron `{expr}`  fires_18m={len(hits)}")
-    for err in guard_sync_ok():
-        problems.append(err)
+    guard_path = ROOT / ".github" / "shabbat" / "guard.sh"
+    guard = strip_script(guard_path.read_text()) if guard_path.is_file() else None
+    if guard is None:
+        problems.append("Missing .github/shabbat/guard.sh")
+    problems.extend(guard_sync_ok())
     for wf in files:
         rel = f".github/workflows/{wf.name}: "
         text = wf.read_text()
         workflow = mapping(text.splitlines())
         jobs = job_fields(workflow)
+        for label in env_clock_problems(text, workflow, jobs):
+            problems.append(rel + f"{label} env cannot be verified free of SHABBAT_GUARD_NOW")
         if not workflow_yaml_supported(text, workflow, jobs):
             problems.append(rel + "unsupported YAML form for the Shabbat check")
             continue
@@ -426,13 +438,20 @@ def main() -> int:
             for step in step_fields(job):
                 step_id = field_value(step, "id")
                 if step_id == "recheck" or step_id.startswith("recheck-"):
-                    run = step.get("run", EMPTY)
-                    if not (GUARD_BLOCK.search("\n".join(run.lines))
-                            and GUARD_BLOCK.search(field_value(step, "run"))):
-                        wiring_errors.append(
-                            f"{rel}job {name!r} step {step_id!r} "
-                            "must contain the Shabbat guard markers"
-                        )
+                    try:
+                        run = field_value(step, "run")
+                    except (ValueError, KeyError):
+                        run = ""
+                    label = f"{rel}job {name!r} step {step_id!r}"
+                    begin = "# BEGIN SHABBAT_GUARD\n"
+                    end = "# END SHABBAT_GUARD\n"
+                    body = run[len(begin):-len(end)]
+                    if "BEGIN SHABBAT_GUARD" not in run and "END SHABBAT_GUARD" not in run:
+                        wiring_errors.append(f"{label} must contain the Shabbat guard markers")
+                    elif (not run.startswith(begin) or not run.endswith(end)
+                          or "BEGIN SHABBAT_GUARD" in body or "END SHABBAT_GUARD" in body
+                          or strip_script(body) != guard):
+                        wiring_errors.append(f"{label} must be exactly the Shabbat guard block")
         if wiring_errors:
             details = " | ".join(error.removeprefix(rel) for error in wiring_errors)
             problems.append(rel + details)

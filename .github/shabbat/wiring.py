@@ -195,6 +195,18 @@ def env_clock_problems(text, workflow, jobs):
                       for index, step in enumerate(step_fields(job), 1))
 
     problems = set()
+    # A flow mapping, alias, anchor or tag here hides env from the line reader.
+    unreadable = ("{", "[", "*", "&", "!")
+    for name, job in jobs.items():
+        container = job.get("container", EMPTY)
+        if uncomment(container.value).startswith(unreadable):
+            problems.add(f"job {name!r} container")
+        services = job.get("services", EMPTY)
+        if uncomment(services.value).startswith(unreadable):
+            problems.add(f"job {name!r} services")
+        for service, field in mapping(services.lines).items():
+            if uncomment(field.value).startswith(unreadable):
+                problems.add(f"job {name!r} service {service!r}")
     for label, fields in scopes:
         if "env" not in fields:
             continue

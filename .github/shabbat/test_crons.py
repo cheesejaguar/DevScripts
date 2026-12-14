@@ -1300,7 +1300,7 @@ def _self_check_scotty_r1() -> list[str]:
             r"$'\x67it' push",
             "git -C dir $'push'",
             "bash -c $'git push'",
-            r"bash -c $'git\npush'",
+            r"bash -c $'echo hi\ngit push'",
         )),
         ("M4", False, (
             "git $'status'",

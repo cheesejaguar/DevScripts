@@ -196,10 +196,10 @@ def env_clock_problems(text, workflow, jobs):
             continue
         field = fields["env"]
         inline = uncomment(field.value)
-        entries = [line for line in field.lines if content(line)]
-        if ((inline and (inline != "{}" or entries))
-                or (not inline and (not entries or not block_mapping_supported(entries)))
-                or any(name.casefold() == key for name in mapping(entries))):
+        env_lines = [line for line in field.lines if content(line)]
+        if ((inline and (inline != "{}" or env_lines))
+                or (not inline and (not env_lines or not block_mapping_supported(env_lines)))
+                or any(name.casefold() == key for name in mapping(env_lines))):
             problems.add(label)
 
     try:

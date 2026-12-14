@@ -429,6 +429,10 @@ def main() -> int:
         jobs = job_fields(workflow)
         for label in env_clock_problems(text, workflow, jobs):
             problems.append(rel + f"{label} env cannot be verified free of SHABBAT_GUARD_NOW")
+        # Container, service and $GITHUB_ENV writes can pin the clock too, so any mention
+        # outside the sync-checked guard blocks fails closed.
+        if re.search("SHABBAT_GUARD_NOW", GUARD_BLOCK.sub("", text), re.I):
+            problems.append(rel + "SHABBAT_GUARD_NOW may only appear inside the Shabbat guard block")
         if not workflow_yaml_supported(text, workflow, jobs):
             problems.append(rel + "unsupported YAML form for the Shabbat check")
             continue

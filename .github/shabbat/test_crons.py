@@ -1391,10 +1391,59 @@ def _self_check_scotty_r1() -> list[str]:
     return failures
 
 
+def _self_check_scotty_r1_review() -> list[str]:
+    """Review of the M5 fix: flow-style container and services mappings without PyYAML."""
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from tempfile import TemporaryDirectory
+    from textwrap import indent
+    from unittest.mock import patch
+
+    failures = []
+    guard_source = (HERE / "guard.sh").read_bytes()
+    block = "# BEGIN SHABBAT_GUARD\n" + guard_source.decode().split("\n", 1)[1] + "# END SHABBAT_GUARD\n"
+    run = "        run: |\n" + indent(block, " " * 10)
+    clean = (
+        "name: scotty-r1-review\non: push\njobs:\n  work:\n    runs-on: ubuntu-latest\n    steps:\n"
+        "      - id: recheck\n        shell: bash\n" + run
+    )
+    key = r'"SHABBAT_GUARD_NO\x57"'
+    cases = (
+        ("container flow mapping with escaped key",
+         f"    container: {{image: ubuntu, env: {{{key}: x}}}}\n", True),
+        ("services flow mapping with escaped key",
+         f"    services: {{db: {{image: postgres, env: {{{key}: x}}}}}}\n", True),
+        ("container image string", "    container: ubuntu:22.04\n", False),
+    )
+    with TemporaryDirectory() as td:
+        root = Path(td)
+        workflows = root / ".github" / "workflows"
+        workflows.mkdir(parents=True)
+        (root / ".github" / "shabbat").mkdir()
+        (root / ".github" / "shabbat" / "guard.sh").write_bytes(guard_source)
+        fixture = workflows / "fixture.yml"
+        for blocked in (False, True):
+            for label, extra, forbidden in cases:
+                fixture.write_text(clean.replace("    steps:\n", extra + "    steps:\n", 1))
+                output = StringIO()
+                with (patch.dict(sys.modules, {"yaml": None} if blocked else {}),
+                      patch.multiple(sys.modules[__name__], ROOT=root, WF_DIR=workflows),
+                      redirect_stdout(output)):
+                    status = main()
+                lines = [line for line in output.getvalue().splitlines() if line.startswith("  - ")]
+                expected = int(forbidden)
+                if status != expected or (forbidden and not any(
+                        "SHABBAT_GUARD_NOW" in line and "env" in line for line in lines)):
+                    mode = "without PyYAML" if blocked else "with PyYAML"
+                    failures.append(f"M5 review {label} {mode}: expected exit {expected}, got exit {status} with {lines!r}")
+    return failures
+
+
 if __name__ == "__main__":
     self_check_failures = (
         _self_check_extract() + _self_check_wiring() + _self_check_main() + _self_check_hardening()
         + _self_check_review() + _self_check_scotty_r1()
+        + _self_check_scotty_r1_review()
     )
     for failure in self_check_failures:
         print(f"FAIL self-check: {failure}")

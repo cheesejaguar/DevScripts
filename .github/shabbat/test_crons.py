@@ -1127,9 +1127,100 @@ def _self_check_hardening() -> list[str]:
     return failures
 
 
+def _self_check_review() -> list[str]:
+    """Second-pass review findings: stray clock references and here-document scripts."""
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from tempfile import TemporaryDirectory
+    from textwrap import indent
+    from unittest.mock import patch
+
+    failures = []
+    push_scripts = (
+        "bash <<EOF\ngit push\nEOF",
+        "bash <<'EOF'\nls\nEOF",
+        "bash <<< 'git push'",
+        "echo 'git push' | bash > log",
+        "echo 'git push' | bash 2> err",
+        "cat <<EOF\n$(git push)\nEOF",
+        "cat <<EOF\nnever terminated\n",
+    )
+    inert_scripts = (
+        "cat <<EOF\ngit push\nEOF",
+        "cat <<'EOF'\n$(git push)\nEOF",
+        "python3 - <<'PY'\nprint(\"(\")\nx = '\nPY\nls",
+        "cat <<-EOF\n\tgit push\n\tEOF\ngit status",
+        "bash script.sh > log",
+    )
+    for expected, scripts in ((True, push_scripts), (False, inert_scripts)):
+        for script in scripts:
+            detected = runs_git_push(script)
+            if detected != expected:
+                failures.append(f"LS-175 review runs_git_push({script!r}): expected {expected}, got {detected}")
+
+    guard_source = (HERE / "guard.sh").read_bytes()
+    block = "# BEGIN SHABBAT_GUARD\n" + guard_source.decode().split("\n", 1)[1] + "# END SHABBAT_GUARD\n"
+    run = "        run: |\n" + indent(block, " " * 10)
+    guard = "steps.recheck.outputs.proceed == 'true'"
+    clean = (
+        "name: review-fixture\non: push\njobs:\n  work:\n    runs-on: ubuntu-latest\n    steps:\n"
+        "      - name: Recheck Shabbat\n        id: recheck\n        shell: bash\n" + run
+        + f"      - if: {guard}\n        run: echo work\n"
+    )
+    fake_block = "          # BEGIN SHABBAT_GUARD\n" + indent(guard_source.decode().split("\n", 1)[1], " " * 10) \
+        + "          # END SHABBAT_GUARD\n"
+    cases = [
+        ("clean workflow", clean, ()),
+        ("job container env pin", clean.replace(
+            "    steps:\n", "    container:\n      image: ubuntu\n      env:\n        SHABBAT_GUARD_NOW: fixed\n    steps:\n", 1
+        ), ("SHABBAT_GUARD_NOW",)),
+        ("service env pin", clean.replace(
+            "    steps:\n", "    services:\n      db:\n        image: x\n        env:\n          Shabbat_Guard_Now: fixed\n    steps:\n", 1
+        ), ("SHABBAT_GUARD_NOW",)),
+        ("GITHUB_ENV clock pin in a later step", clean + (
+            f"      - if: {guard}\n        run: echo \"SHABBAT_GUARD_NOW=2026-01-05 12:00:00\" >> \"$GITHUB_ENV\"\n"
+        ), ("SHABBAT_GUARD_NOW",)),
+        ("clock named in a comment", clean.replace("jobs:\n", "# SHABBAT_GUARD_NOW pin\njobs:\n", 1),
+         ("SHABBAT_GUARD_NOW",)),
+    ]
+    with TemporaryDirectory() as td:
+        root = Path(td)
+        workflows = root / ".github" / "workflows"
+        workflows.mkdir(parents=True)
+        (root / ".github" / "shabbat").mkdir()
+        (root / ".github" / "shabbat" / "guard.sh").write_bytes(guard_source)
+        fixture = workflows / "fixture.yml"
+        for label, src, diagnostics in cases:
+            fixture.write_text(src)
+            output = StringIO()
+            with (patch.multiple(sys.modules[__name__], ROOT=root, WF_DIR=workflows),
+                  redirect_stdout(output)):
+                status = main()
+            lines = [line for line in output.getvalue().splitlines() if line.startswith("  - ")]
+            expected = int(bool(diagnostics))
+            if status != expected or (diagnostics and not any(
+                    all(term in line for term in diagnostics) for line in lines)):
+                failures.append(f"LS-174 review {label}: expected exit {expected} with {diagnostics!r}, "
+                                f"got exit {status} ({' | '.join(lines)})")
+
+        # A guard-block lookalike in a non-recheck step is scanned for pushes like any other step.
+        lookalike = clean.replace(
+            f"      - if: {guard}\n        run: echo work\n",
+            f"      - id: not-a-recheck\n        if: {guard}\n        run: |\n" + fake_block,
+        )
+        fixture.write_text(lookalike)
+        problems = check_workflow_wiring(fixture)
+        if not any("immediately preceded" in problem for problem in problems):
+            failures.append(
+                f"LS-175 review: guard-block lookalike in a non-recheck step must be scanned, got {problems!r}"
+            )
+    return failures
+
+
 if __name__ == "__main__":
     self_check_failures = (
         _self_check_extract() + _self_check_wiring() + _self_check_main() + _self_check_hardening()
+        + _self_check_review()
     )
     for failure in self_check_failures:
         print(f"FAIL self-check: {failure}")

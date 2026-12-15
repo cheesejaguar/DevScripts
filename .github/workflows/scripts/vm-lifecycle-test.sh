@@ -199,7 +199,7 @@ curl() {
     printf '\nsource %q\n' "$MOCK"
     return
     ;;
-  */home-assistant/version/*) payload='{"ova":"16.0"}' ;;
+  */home-assistant/version/*) payload='{"hassos":{"generic-aarch64":"16.0"}}' ;;
   *blissos-x86*) payload='Bliss-v16.9.7-x86_64-OFFICIAL-foss-20261001.iso' ;;
   *cachyos-arch*) payload='desktop/261001/' ;;
   *api.umbrel.com*) payload='{"version":"1.7.4"}' ;;
